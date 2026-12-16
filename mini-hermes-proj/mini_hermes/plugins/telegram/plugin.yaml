@@ -1,0 +1,15 @@
+name: telegram-platform
+label: Telegram
+kind: platform
+version: 0.1.0
+description: >
+  Mini Hermes Telegram adapter. Long-polling via python-telegram-bot,
+  relays text chats to the agent loop. Plain-text replies, 4096 split.
+requires_env:
+  - name: TELEGRAM_BOT_TOKEN
+    description: "Telegram bot token from @BotFather"
+    password: true
+optional_env:
+  - name: TELEGRAM_ALLOWED_USERS
+    description: "Comma-separated Telegram user IDs allowed to talk to the bot"
+    password: false

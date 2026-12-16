@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-hermes"
+version = "0.1.0"
+description = "Compact mini Hermes: agent loop, tools, prompt cache, sqlite+FTS5, telegram gateway"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.30,<2",
+    "python-telegram-bot>=21,<23",
+    "pyyaml>=6,<7",
+]
+
+[project.optional-dependencies]
+tui = ["textual>=0.50,<9"]
+
+[project.scripts]
+mini-hermes = "mini_hermes.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mini_hermes*"]

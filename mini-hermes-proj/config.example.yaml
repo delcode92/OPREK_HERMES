@@ -1,0 +1,13 @@
+# Copy to ~/.mini-hermes/config.yaml. Keys go in ~/.mini-hermes/.env, never here.
+model:
+  provider: openrouter          # openrouter | openai | anthropic | custom
+  default: anthropic/claude-sonnet-4.5
+  context_length: 128000
+agent:
+  max_turns: 30
+  compression_threshold: 0.50
+gateway:
+  telegram:
+    enabled: true
+plugins:
+  enabled: [telegram]
