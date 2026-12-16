@@ -4,6 +4,43 @@
     from run_agent import AIAgent
     agent = AIAgent(base_url="http://localhost:30000/v1", model="claude-opus-4-20250514")
     response = agent.run_conversation("Tell me about the latest Python updates")
+
+Purpose
+-------
+Public facade for the agent. This module intentionally contains almost no
+turn logic itself: it composes mixins, forwards most methods to their owning
+modules, and keeps only small shared/stateful helpers that callers and tests
+reach through ``AIAgent`` / ``run_agent``.
+
+Data & logic flow (OpenRouter focus)
+------------------------------------
+1. Entry: ``main()`` below, or library callers such as the gateway, build
+   ``AIAgent(model="vendor/model", provider/base_url/api_key=...)``.
+   ``OPENROUTER_API_KEY`` comes from env/config resolution inside init when
+   ``api_key`` is not passed explicitly.
+2. Init: ``AIAgent.__init__`` only packs its kwargs and forwards them to
+   ``agent.agent_init.init_agent`` — provider/endpoint resolution, client
+   creation, tool pinning, session/store setup and OpenRouter metadata
+   pre-warm all happen there (once per agent, not per prompt).
+3. Turn: ``run_conversation`` is inherited from ``TurnFacadeMixin`` and runs
+   ``agent/conversation_loop.py``. Per API call, this file's forwards send
+   the built ``api_kwargs`` through ``agent.chat_completion_helpers``; for
+   OpenRouter that path adds provider-routing preferences
+   (only/ignore/order/sort/...) and the optional coding-score floor.
+4. Tools/session: tool execution, guardrails, persistence and compression
+   are likewise forwarded to their owning ``agent/`` modules (see the
+   ``_forward`` blocks inside the class).
+
+Key components
+--------------
+- ``AIAgent``: facade class over 14 mixins (lifecycle, streaming, hooks,
+  session, compression, turn facade, vision, reasoning).
+- ``_forward`` / ``_forward_static``: lazy method forwards to owning modules,
+  keeping ``run_agent`` patchable by tests via ``run_agent.<name>``.
+- OpenRouter gates in this file: ``_openrouter_prewarm_done`` (process-level
+  metadata pre-warm guard) and ``_is_openrouter_url()`` (host check reused by
+  init, kwargs building, reasoning params and recovery paths).
+- ``main()``: standalone ``python run_agent.py`` console-script entry point.
 """
 
 # hermes_bootstrap must be the very first import (UTF-8 stdio on Windows; no-op on POSIX).
@@ -144,7 +181,11 @@ from utils import base_url_host_matches, base_url_hostname, env_float
 _MAX_TOOL_WORKERS = 8
 
 
+# ── STEP 0: process-level OpenRouter state ─────────────────────────────
 # Spawn the OpenRouter pre-warm thread once per process, not per AIAgent (gateway thread leak).
+# Consumed in agent/agent_init.py: when provider=="openrouter" or the base URL
+# is openrouter.ai, init sets this Event and starts fetch_model_metadata on a
+# daemon thread, so the first pricing/token estimate doesn't block turn one.
 _openrouter_prewarm_done = threading.Event()
 
 
@@ -213,6 +254,19 @@ class _StreamErrorEvent(Exception):
         self.body: dict[str, Any] = {"error": {"message": message, "code": code, "param": param, "type": "error"}}
 
 
+# ── STEP 1: AIAgent facade — composition only ──────────────────────────
+# This class owns almost no turn logic. Each mixin brings one concern, and the
+# rest of the class body is thin forwards (``_forward(...)``) to the module that
+# really implements the method:
+#   ClientLifecycle/StreamDelivery/StatusOutput — clients, streaming, display
+#   ApiRequestHooks/ApiErrorSummary             — pre/post API hooks, error text
+#   InterruptControl/TurnExplainers/ActivityTracking/RateLimitCredits
+#                                               — interrupts, explanations, budgets
+#   SessionPersistence/CompressionFacade        — session store, context compression
+#   TurnFacadeMixin                             — run_conversation() entry (lease → loop)
+#   VisionMessagePrep/ReasoningParams           — image prep, reasoning payloads
+# Reading this file top-to-bottom therefore shows *wiring*, not execution;
+# follow any ``_forward`` target to find the real implementation.
 class AIAgent(
     ClientLifecycleMixin, StreamDeliveryMixin, StatusOutputMixin, ApiRequestHooksMixin, ApiErrorSummaryMixin,
     InterruptControlMixin, TurnExplainersMixin, ActivityTrackingMixin, RateLimitCreditsMixin,
@@ -225,6 +279,10 @@ class AIAgent(
         "have been dropped to keep the conversation alive. See issue #15236.]"
     )
 
+    # ── STEP 2a: endpoint identity, parsed once per assignment ─────────
+    # The setter caches the lowered URL + hostname so per-call provider gates
+    # (e.g. _is_openrouter_url below) never re-parse the base URL mid-turn.
+    # Model switches rewrite these via the same setter, keeping gates current.
     @property
     def base_url(self) -> str:
         return self._base_url
@@ -235,6 +293,22 @@ class AIAgent(
         self._base_url_lower = value.lower() if value else ""
         self._base_url_hostname = base_url_hostname(value)
 
+    # ── STEP 2b: construction = pure forwarding to init_agent ──────────
+    # This signature is the public AIAgent API (mirrors agent_init.init_agent,
+    # minus the deprecated tool_delay). The body below only packs locals()
+    # into kwargs and calls init_agent(self, ...) — ALL real setup happens
+    # there, once per agent: credential/provider resolution, api_mode pick,
+    # OpenAI client creation, tool/toolset pinning, session store open.
+    #
+    # OpenRouter routing knobs live in the signature further down
+    # (providers_allowed/ignored/order, provider_sort, provider_require_parameters,
+    # provider_data_collection, openrouter_min_coding_score). init_agent stores
+    # them on self; per API call, chat_completion_helpers
+    # ._provider_preferences_for_agent() turns them into the OpenRouter
+    # ``provider`` routing object (only/ignore/order/sort/require_parameters/
+    # data_collection), with config.yaml ``provider_routing.models.<model>``
+    # overlaying the flat constructor values for the *current* model — so
+    # /model switches and fallbacks each carry their own pins.
     def __init__(
         self,
         base_url: str | None = None, api_key: str | None = None, provider: str | None = None, api_mode: str | None = None,
@@ -650,6 +724,13 @@ class AIAgent(
             "See hermes-agent#21444 for symptom history."
         )
 
+    # ── STEP 3a: is this agent talking to OpenRouter? (host gate) ──────
+    # Host-based, not provider-string-based: it must also fire for a custom
+    # base_url that points at openrouter.ai (provider may be "custom"/unset),
+    # and stay quiet for a proxy that merely relays through another host.
+    # Callers: agent_init metadata pre-warm (STEP 0), chat-completions kwargs
+    # (provider preferences + coding-score floor), reasoning params, the
+    # empty-response cache-bypass header, and transport-recovery skips.
     def _is_openrouter_url(self) -> bool:
         """Return True when the base URL targets OpenRouter."""
         return base_url_host_matches(self._base_url_lower, "openrouter.ai")
@@ -663,6 +744,12 @@ class AIAgent(
     _anthropic_prompt_cache_policy = _forward("agent.agent_runtime_helpers", "anthropic_prompt_cache_policy")
     _direct_native_anthropic_tool_cache_capability = _forward("agent.agent_runtime_helpers", "_direct_native_anthropic_tool_cache_capability")
 
+    # ── STEP 3b: api_mode pick for GPT-5.x on OpenAI-wire providers ────
+    # Runs at init/fallback time (agent_init → agent.api_mode), NOT per prompt.
+    # Most OpenRouter models stay on chat_completions; GPT-5.x is rejected
+    # there (unsupported_api_for_model) and may be upgraded to codex_responses
+    # — unless a provider profile/route hook decides per-model, or the route
+    # is Nous/custom/external-process, which never auto-upgrades (below).
     @staticmethod
     def _model_requires_responses_api(model: str) -> bool:
         """True for GPT-5.x, which OpenAI and OpenRouter reject on /v1/chat/completions
@@ -1164,6 +1251,11 @@ class AIAgent(
         """Check if an interrupt has been requested."""
         return self._interrupt_requested
 
+    # ── STEP 4a: prompt assembly forward ───────────────────────────────
+    # Real builder: agent.system_prompt.build_system_prompt. Called from the
+    # turn loop only on build/rebuild (first turn, runtime switch, stale
+    # stored prompt); ordinary turns restore the persisted bytes verbatim, so
+    # this forward is cold-path — see _restore_or_build_system_prompt.
     _build_system_prompt = _forward("agent.system_prompt", "build_system_prompt")
 
     # Call ID of a tool_call entry (dict or object); policy owner: ``session_rules.turns.coalesce_tool_call_id``.
@@ -1291,6 +1383,14 @@ class AIAgent(
     _split_responses_tool_id = staticmethod(_codex_split_responses_tool_id)
     _derive_responses_function_call_id = staticmethod(_codex_derive_responses_function_call_id)
 
+    # ── STEP 4b: provider-send forwards (the hot path) ─────────────────
+    # _build_api_kwargs → chat_completion_helpers.build_api_kwargs dispatches
+    # by api_mode; the chat_completions builder attaches OpenRouter routing
+    # (provider_preferences from STEP 2b + openrouter_min_coding_score) and
+    # the transport turns that into extra_body for the wire. The two
+    # interruptible calls then own streaming/non-streaming execution, stale
+    # timeouts and mid-request aborts; _try_activate_fallback switches
+    # model/provider (and re-pins routing per STEP 2b) on failure.
     _interruptible_api_call = _forward("agent.chat_completion_helpers", "interruptible_api_call")
     _interruptible_streaming_api_call = _forward("agent.chat_completion_helpers", "interruptible_streaming_api_call")
     _try_activate_fallback = _forward("agent.chat_completion_helpers", "try_activate_fallback")
@@ -1364,6 +1464,12 @@ class AIAgent(
         self._set_tool_guardrail_halt(decision)
         return toolguard_synthetic_result(decision)
 
+    # ── STEP 5: tool rounds loop back to STEP 4 ────────────────────────
+    # After a provider reply with tool_calls, the turn loop calls this method:
+    # calls are split into parallel-safe segments vs sequential barriers, run
+    # via the forwards in agent.tool_executor, results appended to messages,
+    # then the loop rebuilds api_kwargs (STEP 4b, same system prompt) and
+    # calls the provider again — OpenRouter routing prefs ride along every round.
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute the assistant's tool calls and append results to ``messages``.
 
@@ -1597,6 +1703,13 @@ def main(
         print("   - Successful conversations → trajectory_samples.jsonl")
         print("   - Failed conversations → failed_trajectories.jsonl")
 
+    # ── Entry (standalone script): build agent → one conversation ──────
+    # Empty model/base_url/api_key are NOT resolved here: they flow into
+    # AIAgent.__init__ → init_agent, which resolves runtime provider +
+    # credentials from config/env (hence the OpenRouter-shaped defaults in
+    # the docstring above: model="vendor/model", OPENROUTER_API_KEY env,
+    # https://openrouter.ai/api/v1 endpoint). One run_conversation() call then
+    # drives the whole loop (STEP 4/5) until a text reply or max_turns.
     try:
         agent = AIAgent(
             base_url=base_url, model=model, api_key=api_key, max_iterations=max_turns,

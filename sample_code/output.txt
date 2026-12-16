@@ -1,0 +1,35 @@
+🤖 AI Agent with Tool Calling
+==================================================
+🤖 AI Agent initialized with model: nvidia/nemotron-3-ultra-550b-a55b:free
+🔗 Using custom base URL: https://openrouter.ai/api/v1
+🔑 Using API key: sk-or-v1...4b5f
+🚫 Disabled toolset 'onboarding': setup_beat
+🚫 Disabled toolset 'catalog': manage_catalog
+🛠️  Final tool selection (46 tools): annotate_preview, browser_exec, browser_vault, clarify, close_terminal, computer_use, delegate_task, desktop_preview, desktop_project, discord, discord_admin, drive_preview, execute_code, focus_pane, gui_tour, manage_connections, memory, patch, process_manage, read_file, read_terminal, read_window_below, search_files, session_search, set_theme, sheets_create, sheets_list, sheets_propose, sheets_read, show_tip, skill_manage, skill_view, skills_list, terminal, text_to_speech, todo_list, video_analyze, video_generate, vision_analyze, web_extract, web_search, whiteboard_create, whiteboard_list, whiteboard_propose, whiteboard_read, write_file
+
+🔎 Tool Search (tier 1): 29 MCP/plugin tools deferred (~11085 tokens) behind tool_search/describe/call — catalog listing embedded.
+
+🛠️  Loaded 20 tools: browser_exec, clarify, delegate_task, execute_code, manage_connections, memory, patch, read_file, search_files, skill_manage, skill_view, skills_list, terminal, tool_call, tool_describe, tool_search, vision_analyze, web_extract, web_search, write_file
+
+   ❌ Disabled toolsets: onboarding, catalog
+⚠️  Some tools may not work due to missing requirements: ['a2a', 'browser-cdp', 'cronjob', 'image_gen', 'kanban', 'mobile_device', 'x_search']
+📊 Context limit: 1,000,000 tokens (compress at 50% = 500,000)
+
+📝 User Query: what is ypur name ?
+
+==================================================
+💬 Starting conversation: 'what is ypur name ?'
+🎉 Conversation completed after 1 OpenAI-compatible API call(s)
+
+==================================================
+📋 CONVERSATION SUMMARY
+==================================================
+✅ Completed: True
+📞 API Calls: 1
+💬 Messages: 2
+
+🎯 FINAL RESPONSE:
+------------------------------
+I'm Hermes Agent, built by Nous Research.
+
+👋 Agent execution completed!

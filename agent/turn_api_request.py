@@ -59,6 +59,97 @@ def _apply_user_turn_request_headers(agent: Any, api_kwargs: Any) -> None:
         _set_extra_header(api_kwargs, _key, _value)
 
 
+def _message_role_counts(api_messages: Any) -> str:
+    """Role histogram of the outgoing list, e.g. ``system=1 user=4 assistant=3 tool=3``.
+
+    Dict order is the first-seen order, so the summary reads in the same order the model does.
+    """
+    if not isinstance(api_messages, list):
+        return "?"
+    counts: dict[str, int] = {}
+    for _message in api_messages:
+        if isinstance(_message, dict):
+            _role = str(_message.get("role") or "?")
+            counts[_role] = counts.get(_role, 0) + 1
+    return " ".join(f"{_role}={_count}" for _role, _count in counts.items())
+
+
+def _user_prompt_preview(api_messages: Any, limit: int = 180) -> str:
+    """The last user turn as ONE short line — what the model was actually asked this call.
+
+    Content can be a string or a multimodal part list; images and other non-text parts collapse
+    to a ``<type>`` marker so a screenshot turn cannot flood the log.
+    """
+    if not isinstance(api_messages, list):
+        return "(none)"
+    for _message in reversed(api_messages):
+        if not isinstance(_message, dict) or _message.get("role") != "user":
+            continue
+
+        # Multimodal turns arrive as [{type: text, text: ...}, {type: image_url, ...}].
+        _content = _message.get("content")
+        if isinstance(_content, list):
+            _pieces = []
+            for _part in _content:
+                if isinstance(_part, dict) and _part.get("type") == "text":
+                    _pieces.append(str(_part.get("text") or ""))
+                elif isinstance(_part, dict):
+                    _pieces.append(f"<{_part.get('type') or 'part'}>")
+            _content = " ".join(_pieces)
+
+        # Prompt text is multi-line by nature; the log line must stay greppable/tail-friendly.
+        _flat = " ".join(str(_content or "").split())
+        return _flat[:limit] + ("…" if len(_flat) > limit else "")
+    return "(none)"
+
+
+def _masked_endpoint(agent: Any) -> str:
+    """``host:port/path`` only: query strings and userinfo can carry credentials."""
+    from urllib.parse import urlsplit
+
+    _parts = urlsplit(agent.base_url or "")
+    _endpoint = "/messages" if agent.api_mode == "anthropic_messages" else (
+        "/responses" if agent.api_mode == "codex_responses" else "/chat/completions"
+    )
+    _host = _parts.hostname or "(no host)"
+    if _parts.port:
+        _host = f"{_host}:{_parts.port}"
+    return f"{_host}{_parts.path.rstrip('/')}{_endpoint}"
+
+
+def _log_provider_request(agent: Any, api_kwargs: Any, api_messages: Any, *, api_call_count: Any) -> None:
+    """One INFO line per outgoing attempt: what gets asked, how big it is, and where it goes.
+
+    This is the block where the prompt leaves the process, so it is the anchor a live
+    ``tail -f ~/.hermes/logs/agent.log`` session reads to see each provider call as it happens.
+    Only sizes + a truncated user preview are logged (never the system prompt or tool schemas):
+    the full redacted body stays behind ``HERMES_DUMP_REQUESTS`` (``logs/request_dump_*.json``).
+    """
+    if not logger.isEnabledFor(logging.INFO):
+        return  # the record would be dropped anyway; skip the counting work
+
+    # System prompt lives in messages[0] on chat-completions / Codex, top-level on Anthropic.
+    _system_text = api_kwargs.get("system") or api_kwargs.get("instructions") or ""
+    if isinstance(api_messages, list) and api_messages and isinstance(api_messages[0], dict):
+        if api_messages[0].get("role") == "system":
+            _system_text = api_messages[0].get("content") or _system_text
+
+    logger.info(
+        "Provider request: model=%s provider=%s api_mode=%s call=%s endpoint=POST %s | "
+        "messages=%s tools=%s system_chars=%s stream=%s | user_prompt=%r",
+        agent.model or "(unset)",
+        agent.provider or "(unset)",
+        agent.api_mode or "(unset)",
+        api_call_count,
+        _masked_endpoint(agent),
+        _message_role_counts(api_messages),
+        len(api_kwargs.get("tools") or []),
+        len(str(_system_text)),
+        bool(api_kwargs.get("stream")),
+        _user_prompt_preview(api_messages),
+    )
+
+
 def _fire_pre_api_request_hook(
     agent: Any, api_kwargs: Any, api_messages: Any, _llm_middleware_trace: Any, *, messages: Any,
     original_user_message: Any, approx_tokens: Any, total_chars: Any, retry_count: Any,
@@ -177,6 +268,9 @@ def build_request_payload(
         _llm_middleware_trace = []
     from agent.prompt_cache_clock import record_attempt_sent
     record_attempt_sent(agent, api_kwargs)
+    # Final payload (post-middleware, post-decoration): log here so the line always matches
+    # the bytes the SDK is about to send. retries/fallbacks each log their own attempt.
+    _log_provider_request(agent, api_kwargs, api_messages, api_call_count=api_call_count)
     return ApiRequestBuild(
         "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
         _original_api_kwargs, _llm_middleware_trace,

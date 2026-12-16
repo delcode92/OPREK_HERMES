@@ -1783,6 +1783,15 @@ def main(
 
     os.environ["HERMES_INTERACTIVE"] = "1"  # terminal_tool: interactive sudo prompts with timeout
 
+    # File logging for the direct `python cli.py` entry point. `hermes` gets this from
+    # hermes_cli.main, but Fire calls this `main()` instead, so everything the CLI logged
+    # before AIAgent init (which calls setup_logging itself) was dropped. Idempotent, so
+    # the later agent-init call is a no-op; level/rotation come from config.yaml logging.*.
+    # Writes ~/.hermes/logs/agent.log (INFO+, rotating) — tail it in another terminal.
+    with suppress(Exception):
+        from hermes_logging import setup_logging
+        setup_logging(mode="cli")
+
     if gateway:
         _run_legacy_gateway()
         return
@@ -1805,6 +1814,20 @@ def main(
         quiet = True
     cli = _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget,
                                verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills)
+
+    # One line per process start: the anchor every later record in agent.log can be read
+    # against (which model/provider/session this run used). Logged on the "cli" logger name
+    # explicitly, because `python cli.py` runs this file as __main__ while `hermes` imports it
+    # — one component name keeps `hermes logs --component cli` working for both entry points.
+    logging.getLogger("cli").info(
+        "CLI start: model=%s provider=%s toolsets=%s session=%s verbose=%s cwd=%s",
+        cli.model or "(unset)",
+        cli.provider or "(unset)",
+        toolsets or "(default)",
+        cli.session_id or "(pending)",
+        cli.verbose,
+        os.getcwd(),
+    )
 
     # Join the background worktree creation before anything consumes TERMINAL_CWD.
     # A requested worktree whose setup failed aborts: never silently run without isolation.
