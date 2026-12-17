@@ -113,20 +113,52 @@ def run_conversation(agent: Agent, user_msg: str, on_event=None) -> dict:
 
     on_event(kind, name, args): optional UI hook (TUI shows tool activity).
     Called from whatever thread runs the turn; None = CLI/gateway (no-op).
+
+    Steps (one turn = steps 0-7, loop repeats 2-7 per tool round):
+      0. accept + persist user message
+      1. per iteration: cancel check -> compression -> request build
+      2. provider call (one HTTP round-trip)
+      3a. no tool_calls -> persist assistant text, RETURN (turn ends)
+      3b. tool_calls    -> persist assistant call, execute tools,
+                           append results, loop back to step 1
+      4. budget exhausted -> persist stop note, return partial result
     """
+    # ── STEP 0: accept the user message ─────────────────────────────────────
+    # Clear any stale cancel flag from a previous turn (TUI Ctrl-C), then
+    # store the message in BOTH places that must never drift apart:
+    #   agent.history  = in-memory list sent to the provider next call
+    #   store (sqlite) = durable copy, survives restart + feeds FTS5 search
     agent.cancel_event.clear()
     agent.history.append({"role": "user", "content": user_msg})
     agent.store.append(agent.session_id, "user", user_msg)
 
+
+    # ── Iteration budget ────────────────────────────────────────────────────
+    # One turn may need MANY provider calls (one per tool round). max_turns
+    # caps total calls so a model stuck calling tools cannot loop forever.
     api_calls = 0
     while api_calls < agent.cfg.max_turns:
+
+        # ── STEP 1a: cooperative cancel check (TUI Ctrl-C) ──────────────────
+        # Checked once per iteration, BEFORE spending another API call.
+        # An in-flight HTTP call cannot be interrupted — worst case we stop
+        # at the next round boundary. Cancelled reply is persisted like a
+        # normal answer so history stays legal (user msg never dangles).
         if agent.cancel_event.is_set():
             text = "(cancelled by user)"
             agent.history.append({"role": "assistant", "content": text})
             agent.store.append(agent.session_id, "assistant", text)
             return {"final_response": text, "api_calls": api_calls,
                     "session_id": agent.session_id, "partial": True}
-        # Preflight compression (real: turn_preflight gate, 50% threshold).
+
+
+        # ── STEP 1b: preflight compression ──────────────────────────────────
+        # If history grew past threshold x context_length (default 50%),
+        # summarize the MIDDLE turns via one extra LLM call and splice:
+        #   head (first 3) + [summary] + tail (last 20)
+        # compressor never splits a tool_call/tool_result pair. On failure
+        # it returns None and we simply continue uncompressed.
+        # NOTE: system prompt is NOT part of history here, never compressed.
         if compressor.should_compress(agent.history, agent.cfg.context_length,
                                       agent.cfg.compression_threshold):
             compressed = compressor.compress(
@@ -134,17 +166,38 @@ def run_conversation(agent: Agent, user_msg: str, on_event=None) -> dict:
             if compressed:
                 agent.history = compressed
 
-        # Ephemeral warning rides AFTER frozen system prompt, never inside it.
+
+        # ── STEP 1c: build the request message list ─────────────────────────
+        #   [0] frozen system prompt — built once at session create, stored
+        #       in DB, replayed byte-identical (provider prefix-cache hits).
+        #       NEVER edited mid-session, or the cache breaks every turn.
+        #   [1] optional ephemeral warning — exists ONLY in this request,
+        #       never written to agent.history or sqlite (e.g. budget notice
+        #       when >80% of max_turns is used up).
+        #   [2..] conversation history as-is (user/assistant/tool messages).
         messages = [{"role": "system", "content": agent.system_prompt}]
         if api_calls + 1 >= agent.cfg.max_turns * 0.8:
             messages.append({"role": "system",
                              "content": "Warning: turn budget nearly exhausted. Wrap up."})
         messages += agent.history
 
+
+        # ── STEP 2: one provider API call ───────────────────────────────────
+        # _call_provider sends messages + tool schemas, retries transient
+        # errors (429/5xx) 3x, and fails loud on 4xx naming the endpoint
+        # (see _call_provider). api_calls counts REAL round-trips this turn
+        # (retries inside _call_provider do not count).
         api_calls += 1
         resp = _call_provider(agent, messages, call_no=api_calls)
         msg = resp.choices[0].message
 
+
+        # ── STEP 3a: plain text reply → turn COMPLETE ───────────────────────
+        # No tool_calls means the model is done. Persist the answer next
+        # to the user message (history legality: user -> assistant) and
+        # RETURN the result dict every caller expects:
+        #   {final_response, api_calls, session_id}
+        # CLI prints final_response; gateway sends it back to the chat.
         if not msg.tool_calls:
             text = msg.content or ""
             agent.history.append({"role": "assistant", "content": text})
@@ -153,7 +206,12 @@ def run_conversation(agent: Agent, user_msg: str, on_event=None) -> dict:
             return {"final_response": text, "api_calls": api_calls,
                     "session_id": agent.session_id}
 
-        # Tool round: record assistant call, execute each, append results, loop.
+
+        # ── STEP 3b: tool round → execute, feed results back, LOOP ──────────
+        # First record the assistant message AS the provider sent it
+        # (content + tool_calls with ids). Providers require this exact
+        # record before tool results; history must mirror the wire format.
+        # The store copy stays text-only (FTS-searchable); ids live in history.
         tool_calls = [{"id": tc.id, "type": "function",
                        "function": {"name": tc.function.name,
                                     "arguments": tc.function.arguments or "{}"}}
@@ -161,6 +219,14 @@ def run_conversation(agent: Agent, user_msg: str, on_event=None) -> dict:
         agent.history.append({"role": "assistant", "content": msg.content or "",
                               "tool_calls": tool_calls})
         agent.store.append(agent.session_id, "assistant", msg.content or "")
+
+        # Execute each requested tool SEQUENTIALLY (parallel = stretch goal).
+        # Per call: parse JSON args (bad JSON -> {} so the tool itself reports
+        # the missing-arg error instead of crashing the turn) -> notify UI
+        # via on_event -> dispatch (tools.py; errors become JSON strings,
+        # never exceptions) -> append {role: tool} result keyed by call id.
+        # Then while-loop repeats from STEP 1: model sees results in history
+        # and either asks for more tools or finishes (STEP 3a).
         for tc in msg.tool_calls:   # sequential v1 (parallel = stretch)
             try:
                 call_args = json.loads(tc.function.arguments or "{}")
@@ -168,13 +234,20 @@ def run_conversation(agent: Agent, user_msg: str, on_event=None) -> dict:
                 call_args = {}
             logger.info("tool call: %s %s", tc.function.name, call_args)
             if on_event:
-                on_event("tool", tc.function.name, call_args)
+                on_event("tool", tc.function.name, call_args) #just for TUI doorbell
             result = tools.dispatch(agent.ctx, tc.function.name, call_args)
             agent.history.append({"role": "tool", "tool_call_id": tc.id,
                                   "content": result})
             agent.store.append(agent.session_id, "tool", result,
                                tool_call_id=tc.id, tool_name=tc.function.name)
 
+
+
+    # ── STEP 4: budget exhausted (while condition failed) ───────────────────
+    # Model kept asking for tools until max_turns ran out. Stop cleanly:
+    # persist a stop note as the assistant reply (history stays legal for
+    # the NEXT turn) and return partial=True so callers can tell this
+    # apart from a real final answer.
     text = "(stopped: max_turns budget reached — raise agent.max_turns in config)"
     agent.history.append({"role": "assistant", "content": text})
     agent.store.append(agent.session_id, "assistant", text)
